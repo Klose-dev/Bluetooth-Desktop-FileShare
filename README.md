@@ -276,6 +276,120 @@ never used for real Bluetooth sharing.
 
 ---
 
+## Architecture diagrams
+
+### 1) System context (local desktop, peer-to-peer)
+
+```mermaid
+flowchart LR
+    subgraph PC_A[Windows Computer A]
+        U1[Signed-in user / Admin] --> UI1[PySide6 UI\nAuth + Shell + Pages]
+        UI1 --> SVC1[Services / Governance\nAuth, approvals, audit, settings]
+        SVC1 --> DB1[(Local SQLite\nfileshare.db)]
+        SVC1 --> FS1[(Local files\nStaging / Downloads / Quarantine)]
+        UI1 --> BT1[BTService\nRFCOMM server+client\nTCP loopback in tests]
+        BT1 --> SEC1[Security checks\nSHA-256 + Defender scan]
+        SEC1 --> FS1
+    end
+
+    subgraph PC_B[Windows Computer B]
+        APP2[Bluetooth Desktop FileShare\n(same app)] --> DB2[(Local SQLite)]
+        APP2 --> FS2[(Local files)]
+    end
+
+    BT1 <==>|"Bluetooth RFCOMM (channel 15)\nFileShare peer protocol\n(no cloud/server relay)"| APP2
+    ADMINCLI[create_admin.py CLI] --> DB1
+    DEFENDER[Windows Defender\nMpCmdRun / Get-MpComputerStatus] -. status/scan .-> SEC1
+```
+
+### 2) Runtime component architecture
+
+```mermaid
+flowchart TB
+    MAIN[main.py] --> THEME[theme.py / widgets.py]
+    MAIN --> AUTHUI[auth.py\nLogin + Registration]
+    MAIN --> SHELL[shell.py\nMainWindow / navigation / BT events]
+
+    SHELL --> PAGES[pages/*\nDashboard Files Messages Transfers\nContacts Security Admin Settings Help]
+    AUTHUI --> SERVICES[services.py]
+    PAGES --> SERVICES
+    SHELL --> BTS[bluetooth.py\nBTService]
+
+    SERVICES --> SEC[security/*\npassword hashing, crypto primitives,\nfile scan/validation, audit integrity]
+    SERVICES --> DB[db.py / database/*\nSQLite facade + SQLAlchemy/Alembic]
+    BTS --> SERVICES
+    BTS --> SEC
+    BTS --> DB
+
+    DB --> SQLITE[(SQLite DB + WAL)]
+    BTS --> NET[Windows Bluetooth RFCOMM\nor TCP loopback test mode]
+    SEC --> DEF[Microsoft Defender]
+```
+
+### 3) Incoming file transfer flow (real peer)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant S as Sender PC (FileShare)
+    participant R as Receiver BTService
+    participant U as Receiver user (UI prompt)
+    participant D as Defender + SHA-256
+    participant DB as Receiver SQLite/Audit
+
+    S->>R: RFCOMM connect + offer (metadata, sender identity, SHA-256)
+    R->>R: Validate metadata / admission rules
+    R->>U: Incoming File Request dialog
+    alt Declined
+        U-->>R: Reject
+        R-->>S: Declined result
+        R->>DB: Audit/transfer status = declined
+    else Accepted
+        U-->>R: Accept
+        R->>R: Receive bytes to staging (not Downloads)
+        R->>D: Verify SHA-256
+        alt Checksum mismatch
+            R->>DB: Record failed integrity + security event
+            R-->>S: Failed (integrity mismatch)
+        else Checksum matched
+            R->>D: Microsoft Defender scan
+            alt Threat detected
+                R->>R: Move to Quarantine (blocked)
+                R->>DB: Inspection/quarantine/audit = threat blocked
+                R-->>S: Failed (blocked/quarantined)
+            else Clean
+                R->>R: Move to Downloads (conflict-safe name)
+                R->>DB: Inspection/audit = clean, transfer completed
+                R-->>S: Completed + inspection result
+            else Scan unavailable/incomplete
+                R->>R: Save as unverified (explicit warning)
+                R->>DB: Inspection/audit = unverified/incomplete
+                R-->>S: Completed with unverified warning
+            end
+        end
+    end
+```
+
+### 4) Governance / approval model (sensitive admin actions)
+
+```mermaid
+flowchart LR
+    A[Administrator initiates sensitive action] --> B[Backend validates session + admin role]
+    B --> C[Create signed approval request\nrequest hash + nonce + expiry]
+    C --> D[(SQLite: approvals + audit log)]
+    D --> E[Another authorized admin reviews]
+    E --> F{Decision}
+    F -->|Reject| G[Mark rejected + audit\n(no state change applied)]
+    F -->|Approve| H[Verify signature/binding/expiry\nand authorization]
+    H --> I[Apply action\nregistration/device/safe mode/role etc.]
+    I --> J[Append audit record + notifications]
+    G --> J
+```
+
+> Notes: diagrams show the **actual local architecture** (no cloud/server). Bluetooth transfer is real RFCOMM between two FileShare instances; TCP loopback is test-only. Security hardening is in progress, so some controls shown (signed/encrypted handshake details, full quarantine pipeline wiring) may be partially implemented depending on the current build.
+
+---
+
 ## Project layout
 
 ```
